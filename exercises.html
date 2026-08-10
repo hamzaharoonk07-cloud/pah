@@ -2387,7 +2387,7 @@ let holdPraised=false; // reset each time the phase changes so the countdown/pra
 // before doRep() fires), so sampling it at that moment under-reports how well
 // the hold itself was actually performed.
 let repScoreSum=0,repScoreCount=0,lastSpokenHoldSec=null;
-function setRepPhase(p){if(p!==repPhase){repPhase=p;phaseChangedAt=performance.now();holdPraised=false;repScoreSum=0;repScoreCount=0;lastSpokenHoldSec=null;goodFormSince=null;goodFormBadStreak=0;baselineRawBuf.length=0;}}
+function setRepPhase(p){if(p!==repPhase){repPhase=p;phaseChangedAt=performance.now();holdPraised=false;repScoreSum=0;repScoreCount=0;lastSpokenHoldSec=null;goodFormSince=null;goodFormBadStreak=0;deadZoneStreak=0;baselineRawBuf.length=0;}}
 function phaseAge(){return performance.now()-phaseChangedAt;}
 // Separate from phaseAge(): phaseAge() starts the instant the angle merely
 // crosses into the engaged threshold, even if form is still poor right at
@@ -2416,6 +2416,22 @@ const GOOD_FORM_THRESHOLD=88;
 // jump backward/reset without the user actually doing anything wrong.
 let goodFormBadStreak=0;
 const GOOD_FORM_GRACE=5; // ~150-165ms at 30fps
+// Separate from goodFormBadStreak: tracks how long the "dead zone" (neither
+// isEngaged nor isReleased) branch has been sitting there. That branch was
+// meant to absorb a single noisy frame without resetting the countdown, but
+// had no time limit at all — confirmed live: a brief GENUINE tilt followed
+// by settling into a dead-zone resting value (below the target but above
+// the release threshold) left the score frozen at the earlier high value
+// indefinitely, showing a fake "good form" score while standing still,
+// exactly the "no fake metric" failure mode this app is supposed to avoid.
+// Long enough that a genuinely slow, ongoing release (which naturally sits
+// in the dead zone for a second or more while smoothly transitioning down —
+// confirmed live: a realistic ~1s release ramp regressed a first attempt at
+// this fix that used a short grace, losing the rep because it gave up
+// mid-release) is never mistaken for a parked/stuck state, but short enough
+// that truly standing still for several seconds still resolves.
+let deadZoneStreak=0;
+const DEAD_ZONE_GRACE=90; // ~3s at 30fps
 
 // Short percussive beep via Web Audio — a distinct, instant audio cue
 // alongside the spoken number. Speech synthesis can lag, get cut off by a
@@ -3676,6 +3692,7 @@ function runHold(det,lm){
     const s=scoreHold(clampedForScore,lo,hi);
     updateScore(s);setPhase(cfg.activeLabel);
     repScoreSum+=s;repScoreCount++;
+    deadZoneStreak=0;
     // Gate on sessScore (the smoothed value actually shown on screen and used
     // for the skeleton color), not the raw per-frame s — s can already read
     // "good" a frame or two before the displayed/blended score catches up,
@@ -3695,7 +3712,7 @@ function runHold(det,lm){
       setRepPhase('neutral');doRep(repAvg);setFB(cfg.releaseMsg,'');
     }
     else{setRepPhase('neutral');setFB(cfg.shortHoldMsg,'warn');}
-  }else if(repPhase==='engaged'){
+  }else if(repPhase==='engaged'&&++deadZoneStreak<DEAD_ZONE_GRACE){
     // Neither isEngaged nor isReleased matched — a single noisy frame sitting
     // in the dead zone between them, not an actual release. MediaPipe jitter
     // near the threshold edge used to hit this branch and instantly reset
@@ -3703,8 +3720,14 @@ function runHold(det,lm){
     // one bad frame (same class of bug as un-debounced visibility loss —
     // see requireVisible). Just hold the current countdown/state steady and
     // wait for the next frame to resolve back to engaged or genuinely released.
+    // Bounded to DEAD_ZONE_GRACE frames, not indefinite — this branch used to
+    // have no limit at all, so a brief genuine motion into "engaged" followed
+    // by settling into a dead-zone resting value left the score frozen at
+    // the earlier high value forever (confirmed live: standing still showed
+    // a stale ~90%+ "good form" score with no real hold in progress).
     updateHoldCountdown(goodFormSince,cfg.minHoldMs);
   }else{
+    setRepPhase('neutral');
     setFB(cfg.readyMsg,'');setPhase('Ready');
     updateScore(idle||!movedEnough?8:scoreHold(o.value,lo,hi));
     goodFormSince=null;
@@ -3766,6 +3789,7 @@ function runBilateralRaise(lm){
     const s=Math.max(8,scoreHold(clampedForScore,lo,hi)-penalty);
     updateScore(s);setPhase('Raised');
     repScoreSum+=s;repScoreCount++;
+    deadZoneStreak=0;
     if(symErr>25)setFB('Raise both arms evenly — keep them symmetric.','warn');
     // Gate on sessScore (smoothed/displayed), not raw s — see runHold for why.
     if(sessScore>=GOOD_FORM_THRESHOLD){
@@ -3782,13 +3806,16 @@ function runBilateralRaise(lm){
       setRepPhase('down');doRep(repAvg);setFB('Lower complete — raise again with control.','');
     }
     else{setRepPhase('down');setFB('Lower a little slower for full credit.','warn');}
-  }else if(repPhase==='up'){
+  }else if(repPhase==='up'&&++deadZoneStreak<DEAD_ZONE_GRACE){
     // Same dead-zone noise guard as runHold — a single frame where the
     // weaker arm dips just under lo (or symErr briefly spikes) without
     // actually dropping below the avg<40 release threshold isn't a real
-    // lower; don't erase the countdown for it.
+    // lower; don't erase the countdown for it. Bounded, not indefinite —
+    // see runHold's comment on the same fix (a stale frozen score is a
+    // fake metric if this drags on past a brief blip).
     updateHoldCountdown(goodFormSince,1200);
   }else{
+    setRepPhase('down');
     setFB(cfg.readyMsg,'');
     updateScore(idle||!movedEnough?8:scoreHold(avg,lo,hi));
     goodFormSince=null;
