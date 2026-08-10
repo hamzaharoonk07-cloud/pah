@@ -2596,7 +2596,7 @@ const CamDiag={
 
 function openSession(idx){
   sessEx=EX[idx];sessReps=0;sessScore=0;repPhase='neutral';formScores=[];emaAngle=null;lastRepAt=0;phaseChangedAt=0;
-  sessCompleting=false;
+  sessCompleting=false;lastScoreUpdateAt=null;
   angleRawBuf=[];motionHistory=[];visLossStreak=0;noPoseStreak=0;neutralBaseline=null;goodFormSince=null;baselineRawBuf=[];
   torsoRawBuf=[];torsoEma=null;compensationStreak=0;bilateralArmCheck.reset();
   lastVoiceMsg='';lastVoiceAt=0;VoiceCoach.stop();
@@ -3408,13 +3408,34 @@ function doRep(quality){
     announceSR('Rep '+sessReps+' of '+sessEx.reps+' complete.');
   }
 }
+// Blend was a flat 0.5-per-call factor — converges in a fixed NUMBER of
+// frames (~3-4), not a fixed amount of real time. On a device where
+// MediaPipe genuinely runs slower (lower actual inference FPS under load),
+// the same "3-4 frames" takes proportionally longer in wall-clock time, so
+// the displayed score visibly lagged behind real changes specifically on
+// slower hardware even though the underlying tracking itself was current.
+// Time-based exponential smoothing converges in roughly the same real time
+// regardless of how often updateScore() actually gets called.
+let lastScoreUpdateAt=null;
 function updateScore(s){
   // No floor here — a genuine 0 must be reachable (camera lost/body not
   // visible calls this with a literal 0 via requireVisible, and that has to
   // actually show 0%, not a fake minimum). The "never quite hits zero" floor
   // for merely-poor-but-tracked form lives in scoreHold()/the idle-credit
   // call sites instead, which only ever pass 8 as their floor, not 0.
-  sessScore=Math.round(sessScore*0.5+s*0.5); // responsive blend — real changes show up in ~3-4 frames, not a slow decay
+  const now=performance.now();
+  // Cap dt so a long pause (tab backgrounded, brief stall) doesn't snap the
+  // score instantly on the next frame instead of resuming the normal blend.
+  const dt=lastScoreUpdateAt==null?33:Math.min(now-lastScoreUpdateAt,200);
+  lastScoreUpdateAt=now;
+  // 48ms reproduces the old flat-0.5-per-frame blend's convergence speed at
+  // a 30fps reference rate (0.5^4 over 4 frames/132ms ~= e^(-132/48)) — at
+  // that rate this is nearly identical to the old behavior; it only starts
+  // diverging (staying responsive rather than slowing down) once the actual
+  // frame rate drops below that reference.
+  const TAU_MS=48;
+  const alpha=1-Math.exp(-dt/TAU_MS);
+  sessScore=Math.round(sessScore+(s-sessScore)*alpha);
   document.getElementById('s-score').textContent=sessScore+'%';
   setRing(sessScore);
 }
